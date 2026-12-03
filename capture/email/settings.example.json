@@ -1,0 +1,24 @@
+{
+  "out_dir": "~/brain/sources/email",
+  "state_dir": "~/brain/state/email",
+  "pages_dir": "~/brain/vault",
+  "page_folders": [
+    "companies"
+  ],
+  "link_format": "[[{title}]]",
+  "max_body_chars": 10000,
+  "noise_patterns": [
+    {
+      "name": "calendar-receipt",
+      "subject": "^(Accepted|Declined|Tentative|Canceled|Cancelled):|^Accettato:|^(已接受|已拒绝|已謝絕|暂定|取消)"
+    },
+    {
+      "name": "auto-reply",
+      "subject": "^(Automatic reply|Auto ?Reply|自动回复|自動回覆)"
+    },
+    {
+      "name": "build-digest",
+      "subject": "^Build digest\\b.*\\bis ready$"
+    }
+  ]
+}

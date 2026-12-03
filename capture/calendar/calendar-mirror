@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""Mirror a work calendar's meetings onto a Google calendar, one copy per occurrence.
+
+The source is read as iCalendar: from Outlook for Mac over AppleScript, from .ics
+files, or from any command that prints iCalendar. Recurring meetings are expanded
+here, inside a bounded window, so the copy never carries a recurrence rule.
+
+Each copy is marked with a private property and keyed by the source event's UID
+and original start, so a source edit updates the same Google event instead of
+adding one. Only marked copies are ever changed or deleted. The source stays the
+truth; this script never sends invitations and never writes to the source.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from dateutil.rrule import rrulestr
+
+CONFIG_ENV = "CALENDAR_MIRROR_CONFIG"
+DEFAULT_CONFIG = "~/.config/calendar-mirror/config.json"
+RECORD_SEP = "===CALMIRROR-EVENT==="
+HTML_SEP = "===CALMIRROR-HTML==="
+EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+
+DEFAULTS = {
+    "source": {"kind": "ics", "path": "~/calendar-export"},
+    "target": {"gog": "gog", "account": "", "client": "", "gog_home": "",
+               "keyring_password_file": "", "calendar_id": "", "calendar_summary": ""},
+    "marker_key": "calmirror",
+    "marker_value": "source",
+    "timezone": "",
+    "timezone_aliases": {},
+    "window_back_days": 1,
+    "window_forward_days": 60,
+    "state_dir": "~/.local/state/calendar-mirror",
+}
+
+# Exchange names zones the Windows way; map the common ones to IANA names.
+WINDOWS_TZ_FALLBACK = {
+    "China Standard Time": "Asia/Shanghai",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "Singapore Standard Time": "Asia/Singapore",
+    "India Standard Time": "Asia/Kolkata",
+    "GMT Standard Time": "Europe/London",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "Romance Standard Time": "Europe/Paris",
+    "Central Europe Standard Time": "Europe/Budapest",
+    "Eastern Standard Time": "America/New_York",
+    "Central Standard Time": "America/Chicago",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "SA Eastern Standard Time": "America/Sao_Paulo",
+    "UTC": "UTC",
+}
+
+
+class Skip(Exception):
+    pass
+
+
+def load_config(path: str | None) -> dict:
+    path = path or os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG
+    loaded = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    cfg = {**DEFAULTS, **loaded}
+    for section in ("source", "target"):
+        cfg[section] = {**DEFAULTS[section], **loaded.get(section, {})}
+    for key in ("calendar_id", "calendar_summary"):
+        if not cfg["target"][key]:
+            raise SystemExit(f"config: target.{key} is required")
+    return cfg
+
+
+def local_zone(name: str = "") -> dt.tzinfo:
+    """The named zone, else the system's: TZ, then /etc/localtime, then the current offset."""
+    if name:
+        return ZoneInfo(name)
+    candidates = [os.environ.get("TZ", "").lstrip(":")]
+    try:
+        link = os.readlink("/etc/localtime")
+        candidates.append(link.split("zoneinfo/", 1)[1] if "zoneinfo/" in link else "")
+    except OSError:
+        pass
+    for candidate in candidates:
+        if candidate:
+            try:
+                return ZoneInfo(candidate)
+            except (ZoneInfoNotFoundError, ValueError):
+                continue
+    return dt.datetime.now().astimezone().tzinfo
+
+
+# ---------------------------------------------------------------- reading the source
+
+def run(cmd: list[str], timeout: int, stdin: str | None = None, env: dict | None = None) -> str:
+    result = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout, env=env)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:300]
+        raise RuntimeError(f"{Path(cmd[0]).name} failed rc={result.returncode}: {detail}")
+    return result.stdout
+
+
+def applescript_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def fetch_outlook_ics(source: dict, back: int, forward: int) -> str:
+    """Every recurring master plus single events and occurrences in the window, as iCalendar.
+
+    Outlook's scripting interface returns a recurring meeting only at its first
+    date, so a date-range query alone misses standing meetings: read the masters
+    and expand them here.
+    """
+    selectors = [
+        "every calendar event of c whose is recurring is true",
+        "every calendar event of c whose is recurring is false"
+        " and start time is greater than d0 and start time is less than d1",
+        "every calendar event of c whose is occurrence is true"
+        " and start time is greater than d0 and start time is less than d1",
+    ]
+    name = applescript_string(source.get("calendar_name") or "Calendar")
+    account = applescript_string(source.get("account") or "")
+    collected = []
+    for selector in selectors:
+        script = f'''
+with timeout of 900 seconds
+set d0 to (current date) - ({int(back)} * days)
+set d1 to (current date) + ({int(forward)} * days)
+tell application "Microsoft Outlook"
+  set target to missing value
+  repeat with c in every calendar
+    try
+      if (name of c) is {name} and ({account} is "" or (email address of (account of c)) is {account}) then
+        if (count of (calendar events of c)) > 0 then set target to c
+      end if
+    end try
+  end repeat
+  if target is missing value then error "source calendar not found"
+  set c to target
+  set out to ""
+  repeat with e in ({selector})
+    set eventData to icalendar data of e
+    if eventData does not contain "BEGIN:VEVENT" then error "missing event data"
+    if eventData does not contain "https://" then
+      if has html of e then set eventData to eventData & linefeed & "{HTML_SEP}" & linefeed & (content of e)
+    end if
+    set out to out & eventData & linefeed & "{RECORD_SEP}" & linefeed
+  end repeat
+  return out
+end tell
+end timeout
+'''
+        collected.append(run(["osascript", "-"], timeout=960, stdin=script))
+    return "".join(collected)
+
+
+def split_calendar(text: str) -> str:
+    """One record per VEVENT from a VCALENDAR file, each with the file's VTIMEZONE blocks."""
+    zones = "\n".join(re.findall(r"BEGIN:VTIMEZONE.*?END:VTIMEZONE", text, flags=re.S))
+    events = re.findall(r"BEGIN:VEVENT.*?END:VEVENT", text, flags=re.S)
+    begun = len(re.findall(r"^BEGIN:VEVENT", text, flags=re.M))
+    if begun != len(events) or len(re.findall(r"^END:VEVENT", text, flags=re.M)) != begun:
+        # A cut-off file would read as cancelled meetings and delete their copies.
+        raise Skip(f"incomplete calendar input: {begun} events begin, {len(events)} end")
+    return "".join(f"{zones}\n{event}\n{RECORD_SEP}\n" for event in events)
+
+
+def fetch_source(cfg: dict) -> str:
+    source = cfg["source"]
+    kind = source.get("kind", "ics")
+    if kind == "outlook":
+        return fetch_outlook_ics(source, cfg["window_back_days"], cfg["window_forward_days"])
+    if kind == "command":
+        text = run(list(source["command"]), timeout=int(source.get("timeout", 900)))
+        return text if RECORD_SEP in text else split_calendar(text)
+    if kind == "ics":
+        path = Path(source["path"]).expanduser()
+        files = sorted(path.glob("*.ics")) if path.is_dir() else [path]
+        if not files:
+            raise FileNotFoundError(f"no .ics files in {path}")
+        return "".join(split_calendar(f.read_text(encoding="utf-8")) for f in files)
+    raise SystemExit(f"config: unknown source.kind {kind!r}")
+
+
+# ---------------------------------------------------------------- parsing iCalendar
+
+def unfold(block: str) -> list[str]:
+    lines: list[str] = []
+    for raw in block.replace("\r\n", "\n").split("\n"):
+        if raw[:1] in (" ", "\t") and lines:
+            lines[-1] += raw[1:]
+        else:
+            lines.append(raw)
+    return lines
+
+
+def tzid_map(lines: list[str]) -> dict[str, str]:
+    """TZID to IANA name, from Outlook's X-ENTOURAGE-CFTIMEZONE inside each VTIMEZONE."""
+    mapping: dict[str, str] = {}
+    current = None
+    for line in lines:
+        if line.startswith("TZID:"):
+            current = line[5:].strip()
+        elif line.startswith("X-ENTOURAGE-CFTIMEZONE:") and current:
+            mapping[current] = line.split(":", 1)[1].strip()
+    return mapping
+
+
+def resolve_tz(tzid: str | None, mapping: dict[str, str], default_tz: dt.tzinfo) -> dt.tzinfo:
+    if not tzid:
+        return default_tz
+    name = mapping.get(tzid) or WINDOWS_TZ_FALLBACK.get(tzid, tzid)
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise Skip(f"unmapped timezone {tzid!r}")
+
+
+def parse_dt(value: str, params: dict[str, str], mapping: dict[str, str], default_tz: dt.tzinfo):
+    value = value.strip()
+    if params.get("VALUE") == "DATE" or re.fullmatch(r"\d{8}", value):
+        return dt.date.fromisoformat(f"{value[:4]}-{value[4:6]}-{value[6:8]}"), True
+    if value.endswith("Z"):
+        naive = dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ")
+        return naive.replace(tzinfo=dt.timezone.utc), False
+    naive = dt.datetime.strptime(value, "%Y%m%dT%H%M%S")
+    return naive.replace(tzinfo=resolve_tz(params.get("TZID"), mapping, default_tz)), False
+
+
+def split_prop(line: str) -> tuple[str, dict[str, str], str]:
+    head, _, value = line.partition(":")
+    parts = head.split(";")
+    params = {}
+    for chunk in parts[1:]:
+        key, _, val = chunk.partition("=")
+        params[key.upper()] = val.strip('"')
+    return parts[0].upper(), params, value
+
+
+def parse_vevents(text: str, default_tz: dt.tzinfo = dt.timezone.utc,
+                  aliases: dict[str, str] | None = None) -> list[dict]:
+    """One dict per VEVENT. An incomplete event stops the run rather than look like a cancellation."""
+    events = []
+    for block in text.split(RECORD_SEP):
+        block, _, html_body = block.partition(HTML_SEP)
+        if "BEGIN:VEVENT" not in block:
+            continue
+        lines = unfold(block)
+        mapping = {**(aliases or {}), **tzid_map(lines)}
+        inside = False
+        alarm = False
+        event: dict = {"exdate": []}
+        for line in lines:
+            if line.startswith("BEGIN:VEVENT"):
+                inside = True
+                continue
+            if line.startswith("END:VEVENT"):
+                break
+            # A reminder carries its own DESCRIPTION, which would overwrite the meeting's body.
+            if line.startswith("BEGIN:VALARM"):
+                alarm = True
+                continue
+            if line.startswith("END:VALARM"):
+                alarm = False
+                continue
+            if not inside or alarm or ":" not in line:
+                continue
+            name, params, value = split_prop(line)
+            if name == "UID":
+                event["uid"] = value.strip()
+            elif name == "SUMMARY":
+                event["summary"] = decode_ical_single_line_text(value)
+            elif name == "LOCATION":
+                event["location"] = decode_ical_single_line_text(value)
+            elif name == "DESCRIPTION":
+                event["description"] = decode_ical_multiline_text(value)
+            elif name in ("ATTENDEE", "ORGANIZER"):
+                event.setdefault("people", []).append(person(params, value))
+            elif name == "STATUS":
+                event["status"] = value.strip().upper()
+            elif name == "DTSTART":
+                event["dtstart"], event["all_day"] = parse_dt(value, params, mapping, default_tz)
+            elif name == "DTEND":
+                event["dtend"], _ = parse_dt(value, params, mapping, default_tz)
+            elif name == "RRULE":
+                event["rrule"] = value.strip()
+            elif name == "RECURRENCE-ID":
+                event["recurrence_id"], _ = parse_dt(value, params, mapping, default_tz)
+            elif name == "LAST-MODIFIED":
+                event["modified"], _ = parse_dt(value, params, mapping, default_tz)
+            elif name == "DTSTAMP":
+                event["stamped"], _ = parse_dt(value, params, mapping, default_tz)
+            elif name == "EXDATE":
+                for piece in value.split(","):
+                    moment, _ = parse_dt(piece, params, mapping, default_tz)
+                    event["exdate"].append(moment)
+        if not event.get("uid") or not event.get("dtstart") or "END:VEVENT" not in lines:
+            raise ValueError("incomplete source VEVENT; refusing partial reconciliation")
+        recovered_link = join_url(html.unescape(html_body))
+        if recovered_link and not join_url(event.get("description", "")):
+            event["description"] = event.get("description", "") + "\n\nJoin: " + recovered_link
+        events.append(event)
+    return events
+
+
+JOIN_URL = re.compile(r"https://(?:teams\.microsoft\.com|(?:[\w-]+\.)?zoom\.us|meet\.google\.com)/[^\s<>\"']+")
+
+
+def person(params: dict[str, str], value: str) -> str:
+    address = value.strip().removeprefix("mailto:").removeprefix("MAILTO:")
+    name = decode_ical_single_line_text(params.get("CN", ""))
+    return f"{name} <{address}>" if name and name != address else address
+
+
+GUESTS_LISTED = 25
+# Google keeps the first 8,192 characters of a description; a longer copy never matches its source.
+DESCRIPTION_LIMIT = 8192
+
+
+def annotate(description: str, people: list[str]) -> str:
+    """Write the guest list into the body; a real attendee would get an invitation."""
+    seen = list(dict.fromkeys(people))
+    body = description
+    if seen:
+        body = f"Attendees: {', '.join(seen)}\n\n{description}".strip()
+        if len(body) > DESCRIPTION_LIMIT and len(seen) > GUESTS_LISTED:
+            guests = f"{', '.join(seen[:GUESTS_LISTED])} and {len(seen) - GUESTS_LISTED} more"
+            body = f"Attendees: {guests}\n\n{description}".strip()
+    return body if len(body) <= DESCRIPTION_LIMIT else body[:DESCRIPTION_LIMIT].rstrip()
+
+
+def join_url(description: str) -> str:
+    match = JOIN_URL.search(description)
+    return match.group(0).rstrip(".,;)>") if match else ""
+
+
+def decode_ical_multiline_text(value: str) -> str:
+    return (value.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",")
+            .replace("\\;", ";").replace("\\\\", "\\").strip())
+
+
+def decode_ical_single_line_text(value: str) -> str:
+    return (value.replace("\\n", " ").replace("\\N", " ").replace("\\,", ",")
+            .replace("\\;", ";").replace("\\\\", "\\").strip())
+
+
+# ---------------------------------------------------------------- expanding occurrences
+
+def normalize_until(rule: str, dtstart: dt.datetime) -> str:
+    """RFC 5545 requires a UTC UNTIL when DTSTART is zoned; some servers write local time."""
+    match = re.search(r"UNTIL=([0-9T]+Z?)", rule)
+    if not match or match.group(1).endswith("Z"):
+        return rule
+    raw = match.group(1)
+    if re.fullmatch(r"\d{8}", raw):
+        raw += "T235959"
+    naive = dt.datetime.strptime(raw, "%Y%m%dT%H%M%S")
+    aware = naive.replace(tzinfo=dtstart.tzinfo).astimezone(dt.timezone.utc)
+    return rule.replace(match.group(0), f"UNTIL={aware.strftime('%Y%m%dT%H%M%SZ')}")
+
+
+def expand(event: dict, win_start: dt.datetime, win_end: dt.datetime) -> list[dt.datetime]:
+    dtstart = as_dt(event["dtstart"])
+    rule = event.get("rrule")
+    if not rule:
+        return [dtstart] if win_start <= dtstart <= win_end else []
+    try:
+        occurrences = rrulestr(normalize_until(rule, dtstart), dtstart=dtstart)
+        materialized = list(occurrences.between(win_start, win_end, inc=True))
+    except Exception as exc:
+        raise Skip(f"unsupported rule {rule!r}: {exc}")
+    excluded = {as_dt(moment) for moment in event["exdate"]}
+    return [m for m in materialized if m not in excluded]
+
+
+def rfc3339(moment: dt.datetime) -> str:
+    return moment.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def as_dt(value) -> dt.datetime:
+    """All-day dates are anchored at UTC midnight, and written back as UTC dates."""
+    if isinstance(value, dt.datetime):
+        return value
+    return dt.datetime.combine(value, dt.time(0, 0), tzinfo=dt.timezone.utc)
+
+
+def duration_of(event: dict) -> dt.timedelta:
+    start, end = event.get("dtstart"), event.get("dtend")
+    if start is None or end is None:
+        return dt.timedelta(days=1) if event.get("all_day") else dt.timedelta(hours=1)
+    delta = as_dt(end) - as_dt(start)
+    return delta if delta > dt.timedelta(0) else dt.timedelta(hours=1)
+
+
+def source_identity(event: dict, original_start=None) -> dict:
+    instance = rfc3339(original_start) if original_start is not None else "single"
+    return {
+        "source_key": hashlib.sha256(f"{event['uid']}|{instance}".encode()).hexdigest(),
+        "source_uid": event["uid"],
+        "source_instance": instance,
+    }
+
+
+def occurrence(event: dict, start: dt.datetime, original_start) -> dict:
+    return {
+        **source_identity(event, original_start),
+        "summary": event.get("summary") or "(no title)",
+        "location": join_url(event.get("description") or "") or event.get("location") or "",
+        "description": annotate(event.get("description") or "", event.get("people") or []),
+        "start": start,
+        "end": start + duration_of(event),
+        "all_day": bool(event.get("all_day")),
+    }
+
+
+def build_desired(events: list[dict], win_start, win_end) -> tuple[list[dict], list[str]]:
+    """Every occurrence in the window, and the events that could not be expanded."""
+    exceptions: dict[tuple[str, str], dict] = {}
+    problems: list[str] = []
+    for event in events:
+        if event.get("recurrence_id"):
+            exceptions[(event["uid"], rfc3339(as_dt(event["recurrence_id"])))] = event
+
+    desired: dict[tuple[str, str], dict] = {}
+    edited: dict[tuple[str, str], dt.datetime] = {}
+    for event in events:
+        if event.get("recurrence_id") or event.get("status") == "CANCELLED":
+            continue
+        try:
+            starts = expand(event, win_start, win_end)
+        except Skip as exc:
+            problems.append(f"{event.get('summary', '?')}: {exc}")
+            continue
+        for start in starts:
+            key = (event["uid"], rfc3339(start))
+            if key in exceptions:
+                continue
+            edited[key] = event.get("modified") or event.get("stamped") or EPOCH
+            desired[key] = occurrence(event, start, start if event.get("rrule") else None)
+
+    for (uid, _), event in exceptions.items():
+        if event.get("status") == "CANCELLED":
+            continue
+        start = as_dt(event["dtstart"])
+        if not win_start <= start <= win_end:
+            continue
+        key = (uid, rfc3339(start))
+        edited[key] = event.get("modified") or event.get("stamped") or EPOCH
+        desired[key] = occurrence(event, start, as_dt(event["recurrence_id"]))
+
+    # An organiser may move a series occurrence and also send a fresh invite for the same slot;
+    # the calendar then holds two entries, and only the more recently edited one is mirrored.
+    newest: dict[tuple, tuple] = {}
+    for key, item in desired.items():
+        meeting = (" ".join(item["summary"].split()).casefold(), rfc3339(item["start"]),
+                   rfc3339(item["end"]), item["all_day"])
+        rank = (as_dt(edited[key]), item["source_key"])
+        if meeting not in newest or rank > newest[meeting][0]:
+            newest[meeting] = (rank, item)
+    ordered = sorted((item for _, item in newest.values()), key=lambda item: item["start"])
+    return ordered, problems
+
+
+# ---------------------------------------------------------------- writing Google
+
+def gog_env(target: dict) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GOG_")}
+    if target.get("gog_home"):
+        env["GOG_HOME"] = str(Path(target["gog_home"]).expanduser())
+    if target.get("keyring_password_file"):
+        env["GOG_KEYRING_BACKEND"] = "file"
+        env["GOG_KEYRING_PASSWORD"] = Path(target["keyring_password_file"]).expanduser().read_text().strip()
+    return env
+
+
+def gog(cfg: dict, *args: str, timeout: int = 180) -> str:
+    target = cfg["target"]
+    cmd = [str(Path(target["gog"]).expanduser()) if "/" in target["gog"] else target["gog"]]
+    if target.get("gog_home"):
+        cmd += ["--home", str(Path(target["gog_home"]).expanduser())]
+    if target.get("account"):
+        cmd += ["--account", target["account"]]
+    if target.get("client"):
+        cmd += ["--client", target["client"]]
+    cmd += ["--no-input", "--json", "calendar", *args]
+    return run(cmd, timeout=timeout, env=gog_env(target))
+
+
+def assert_target_calendar(cfg: dict) -> None:
+    """Stop unless the target calendar exists under the expected name."""
+    target = cfg["target"]
+    listing = json.loads(gog(cfg, "calendars"))
+    entries = listing.get("calendars") or listing.get("items") or []
+    match = next((c for c in entries if c.get("id") == target["calendar_id"]), None)
+    if match is None:
+        raise SystemExit(f"target calendar {target['calendar_id']!r} not found")
+    if match.get("summary") != target["calendar_summary"]:
+        raise SystemExit(f"target calendar summary is {match.get('summary')!r},"
+                         f" expected {target['calendar_summary']!r}")
+
+
+def existing_mirrored(cfg: dict, win_start, win_end) -> list[dict]:
+    marker = f"{cfg['marker_key']}={cfg['marker_value']}"
+    payload = json.loads(gog(
+        cfg, "events", cfg["target"]["calendar_id"], "--from", rfc3339(win_start), "--to", rfc3339(win_end),
+        "--private-prop-filter", marker, "--all-pages", "--max", "2500"))
+    kept = []
+    for event in payload.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        private = (event.get("extendedProperties") or {}).get("private") or {}
+        if private.get(cfg["marker_key"]) == cfg["marker_value"]:
+            kept.append(event)
+    return kept
+
+
+def write_event(cfg: dict, item: dict, event_id: str | None = None) -> None:
+    # Event text can start with "-", which a flag parser reads as a flag unless bound with "=".
+    calendar_id = cfg["target"]["calendar_id"]
+    args = ["update" if event_id else "create", calendar_id]
+    if event_id:
+        args.append(event_id)
+    args += [f"--summary={item['summary']}"]
+    if item["all_day"]:
+        args += ["--all-day",
+                 "--from", item["start"].astimezone(dt.timezone.utc).strftime("%Y-%m-%d"),
+                 "--to", item["end"].astimezone(dt.timezone.utc).strftime("%Y-%m-%d")]
+    else:
+        args += ["--from", rfc3339(item["start"]), "--to", rfc3339(item["end"])]
+    args += [f"--location={item['location']}", f"--description={item['description']}"]
+    args += ["--send-updates", "none", "--transparency", "opaque",
+             "--private-prop", f"{cfg['marker_key']}={cfg['marker_value']}"]
+    for key in ("source_key", "source_uid", "source_instance"):
+        args += ["--private-prop", f"{key}={item[key]}"]
+    gog(cfg, *args)
+
+
+def google_fields(event: dict) -> tuple:
+    def stamp(value):
+        if value.get("date"):
+            return value["date"]
+        return rfc3339(dt.datetime.fromisoformat(value["dateTime"].replace("Z", "+00:00")))
+    return (
+        event.get("summary", ""), stamp(event["start"]), stamp(event["end"]),
+        bool(event["start"].get("date")), event.get("location", ""),
+        event.get("description", ""), event.get("transparency", "opaque"),
+    )
+
+
+def desired_fields(item: dict) -> tuple:
+    def stamp(value):
+        return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%d") if item["all_day"] else rfc3339(value)
+    return (item["summary"], stamp(item["start"]), stamp(item["end"]),
+            item["all_day"], item["location"], item["description"], "opaque")
+
+
+def reconcile_plan(cfg: dict, desired: list[dict], existing: list[dict]) -> list[tuple]:
+    """Creates and updates first, then deletes. Anything ambiguous stops the run for review."""
+    by_key: dict[str, list[dict]] = {}
+    legacy = []
+    eligible = []
+    for event in existing:
+        props = (event.get("extendedProperties") or {}).get("private") or {}
+        if props.get(cfg["marker_key"]) != cfg["marker_value"]:
+            continue
+        if event.get("attendees") or event.get("recurrence") or event.get("recurringEventId"):
+            raise ValueError("managed copy has attendees or recurrence; manual review required")
+        eligible.append(event)
+        if props.get("source_key"):
+            by_key.setdefault(props["source_key"], []).append(event)
+        else:
+            legacy.append(event)
+    if len({e["id"] for e in eligible}) != len(eligible):
+        raise ValueError("duplicate Google ID in listing")
+    if len({i["source_key"] for i in desired}) != len(desired):
+        raise ValueError("duplicate source occurrence identity")
+    used = set()
+    plan = []
+    for item in desired:
+        matches = by_key.get(item["source_key"], [])
+        if len(matches) > 1:
+            raise ValueError("multiple Google copies share a source identity")
+        if not matches:
+            # A marked copy without a source key is adopted by exact title, start, end and all-day.
+            matches = [e for e in legacy if e["id"] not in used
+                       and google_fields(e)[:4] == desired_fields(item)[:4]]
+            if len(matches) > 1:
+                raise ValueError("ambiguous legacy copy; manual review required")
+        if not matches:
+            plan.append(("create", None, item))
+            continue
+        event = matches[0]
+        used.add(event["id"])
+        props = event.get("extendedProperties", {}).get("private", {})
+        linked = all(props.get(k) == item[k] for k in ("source_key", "source_uid", "source_instance"))
+        if not linked or google_fields(event) != desired_fields(item):
+            plan.append(("update", event["id"], item))
+    plan += [("delete", e["id"], e) for e in eligible if e["id"] not in used]
+    return plan
+
+
+# ---------------------------------------------------------------- the run
+
+def mirror(cfg: dict, dry_run: bool) -> int:
+    zone = local_zone(cfg.get("timezone") or "")
+    now = dt.datetime.now(dt.timezone.utc)
+    win_start = now - dt.timedelta(days=cfg["window_back_days"])
+    win_end = now + dt.timedelta(days=cfg["window_forward_days"])
+
+    try:
+        events = parse_vevents(fetch_source(cfg), zone, cfg.get("timezone_aliases") or {})
+    except Skip as exc:
+        print(f"UNMIRRORED {exc}; no calendar writes", file=sys.stderr)
+        return 1
+    if not events:
+        print("no source events parsed", file=sys.stderr)
+        return 1
+    desired, problems = build_desired(events, win_start, win_end)
+    if problems or not desired:
+        for problem in problems:
+            print(f"UNMIRRORED {problem}", file=sys.stderr)
+        print("incomplete or empty source window; no calendar writes", file=sys.stderr)
+        return 1
+
+    assert_target_calendar(cfg)
+    plan = reconcile_plan(cfg, desired, existing_mirrored(cfg, win_start, win_end))
+
+    if dry_run:
+        print(f"parsed={len(events)} occurrences={len(desired)}")
+        for action, event_id, item in plan:
+            print(f"  {action} {event_id or '-'} {item['summary']}")
+        print(f"operations={len(plan)}")
+        return 0
+
+    for action, event_id, item in plan:
+        if action == "delete":
+            gog(cfg, "delete", cfg["target"]["calendar_id"], event_id, "--send-updates", "none", "-y")
+        else:
+            write_event(cfg, item, event_id)
+
+    if plan:
+        counts = {action: sum(p[0] == action for p in plan) for action in ("create", "update", "delete")}
+        print(f"Calendar mirror: {len(desired)} meetings "
+              f"({win_start.astimezone(zone):%d %b}–{win_end.astimezone(zone):%d %b}); {counts}")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Mirror a calendar's meetings onto a Google calendar")
+    parser.add_argument("--config", help=f"config JSON (default: ${CONFIG_ENV}, then {DEFAULT_CONFIG})")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan and write nothing")
+    args = parser.parse_args(argv)
+
+    cfg = load_config(args.config)
+    state_dir = Path(cfg["state_dir"]).expanduser()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / "mirror.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another calendar reconciliation is running", file=sys.stderr)
+            return 1
+        return mirror(cfg, args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

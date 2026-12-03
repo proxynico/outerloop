@@ -1,0 +1,11 @@
+[
+  {
+    "id": "exhibit-1",
+    "subject": "Garden exhibit",
+    "from": "Robin Example <robin@example.com>",
+    "to": "studio@example.org",
+    "date_iso": "2026-04-10",
+    "folder": "inbox",
+    "body": "The garden exhibit opens on Saturday."
+  }
+]

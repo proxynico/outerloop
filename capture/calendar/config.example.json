@@ -1,0 +1,23 @@
+{
+  "source": {
+    "kind": "outlook",
+    "calendar_name": "Calendar",
+    "account": "you@contoso-foods.example"
+  },
+  "target": {
+    "gog": "gog",
+    "account": "you@contoso-foods.example",
+    "client": "",
+    "gog_home": "",
+    "keyring_password_file": "",
+    "calendar_id": "you@contoso-foods.example",
+    "calendar_summary": "Work"
+  },
+  "marker_key": "calmirror",
+  "marker_value": "source",
+  "timezone": "",
+  "timezone_aliases": {},
+  "window_back_days": 1,
+  "window_forward_days": 60,
+  "state_dir": "~/.local/state/calendar-mirror"
+}

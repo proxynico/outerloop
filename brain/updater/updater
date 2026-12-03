@@ -1,0 +1,1093 @@
+#!/usr/bin/env python3
+"""updater: the nightly page updater. Keeps the brain's pages current from meeting notes,
+and, attended, from weekly notes, what a person states directly, and single chat-days,
+emails or sheet tabs.
+
+Nightly, a model proposes the changes for the pages each new meeting names, one call per
+batch of pages (about 90 KB of prompt each). Attended, the session's agent writes the
+proposals to a file (`--proposals`) and no model is called. Either way one checker applies
+them page by page; a page that breaks a rule is skipped and logged as REFUSED, the rest
+still land, and a meeting with a refused page is retried next run. Undo: the vault's git;
+the caller commits.
+
+Rules the checker enforces on every page:
+  - the page exists, has `## Now`, `## Open Threads` and `## Timeline`, and is not
+    `category: personal`
+  - only the summary, Now, Open Threads, How to work with them, See Also, Timeline and
+    `last-enriched` change
+  - every new or changed Now, thread, lesson and Timeline line cites the source, and a
+    rewritten line keeps its old sources
+  - where the page's type has Now labels, each Now bullet starts with one of them, once
+    each, and a rewritten bullet keeps at most its three newest sources
+  - Timeline only grows; bullets cited `[Source: <name>, direct YYYY-MM-DD]` are never
+    edited or removed; See Also only gains links to existing pages
+  - Now stays within 15 bullets, Open Threads within 7 and lessons within 8
+  - a page that changed since it was read is not written
+  - a page that already cites a meeting is not touched again; attended weeklies and
+    redone meetings use source/base hashes and exact requested outcomes instead
+
+Settings are environment variables; see README.md.
+
+Usage:
+  updater [--since-days N] [--max-meetings N] [--max-writes N]
+          [--dry-run] [--meeting NAME] [--proposals FILE]
+  updater --proposals FILE (--meeting NAME | --direct NAME YYYY-MM-DD
+                            | --source CITATION) [--dry-run]
+"""
+import argparse
+import datetime as dt
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _path(value):
+    return Path(value).expanduser()
+
+
+# --- settings ------------------------------------------------------------------
+
+# The notes vault: a Git repository holding the pages.
+VAULT = _path(os.environ.get("UPDATER_VAULT", "~/brain/vault"))
+# Page folders inside the vault, comma-separated.
+PAGE_DIRS = tuple(d.strip() for d in os.environ.get(
+    "UPDATER_PAGE_DIRS", "companies,people,projects").split(",") if d.strip())
+# Meeting notes (`YYYY-MM-DD <title>.md`) and weekly notes (`YYYY-Www.md`); relative to
+# the vault unless absolute.
+MEETINGS = os.environ.get("UPDATER_MEETINGS", "meetings")
+WEEKS = os.environ.get("UPDATER_WEEKS", "weeks")
+# The shell command that runs the model: it reads the prompt on stdin and prints JSON
+# {"entities": [...]}. $UPDATER_SCHEMA_FILE names a file holding the JSON schema.
+MODEL_CMD = os.environ.get("UPDATER_MODEL_CMD", "")
+TIMEOUT = int(os.environ.get("UPDATER_TIMEOUT", "1200"))
+# Optional style guide: its `## Rules` table (first column) and `## Avoid` bullets go
+# into the prompt.
+STYLE = _path(os.environ.get("UPDATER_STYLE", "~/brain/STYLE.md"))
+# Optional JSON file mapping a page `type` to its Now labels, in order.
+LABELS_FILE = os.environ.get("UPDATER_LABELS", "")
+# Run state: processed.txt, done/<note>.txt and the run lock.
+STATE_DIR = _path(os.environ.get("UPDATER_STATE", "~/.local/state/updater"))
+# Optional log file; every line also goes to stdout.
+LOG_FILE = os.environ.get("UPDATER_LOG", "")
+BATCH_BYTES = int(os.environ.get("UPDATER_BATCH_BYTES", "90000"))
+
+MAX_MEETING_CHARS = 60000
+MAX_NOW, MAX_THREADS, MAX_LESSONS = 15, 7, 8
+MAX_NOW_SOURCES = 3
+NOW = "Now"
+THREADS = "Open Threads"
+LESSONS = "How to work with them"
+SEE_ALSO = "See Also"
+TIMELINE = "Timeline"
+
+MEETING_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) .+")
+WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})$")
+THREAD_DATE_RE = re.compile(r"^- \*\*.+?\((\d{4}-\d{2}-\d{2})\)\*\*")
+# A name inside a citation cannot hold the brackets or commas that delimit it.
+_NAME = r"[^\[\],\n]+"
+DIRECT_RE = re.compile(rf"^({_NAME}), direct (\d{{4}}-\d{{2}}-\d{{2}})$")
+PROTECTED_RE = re.compile(rf"\[Source: {_NAME}, direct \d{{4}}-\d{{2}}-\d{{2}}\]")
+# Chat-days, emails and sheet tabs are cited as plain text.
+PLAIN_RES = (
+    re.compile(rf"^(?:WhatsApp|WeChat|Teams|Slack|Telegram), {_NAME}, (\d{{4}}-\d{{2}}-\d{{2}})$"),
+    re.compile(rf"^Email [^\s,\[\]]+, {_NAME}, (\d{{4}}-\d{{2}}-\d{{2}})$"),
+    re.compile(rf"^Sheet, {_NAME}, {_NAME}, (\d{{4}}-\d{{2}}-\d{{2}})$"),
+)
+LABEL_RE = re.compile(r"^(?:- )?\*\*([^*]+?):\*\*")
+DATED_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) \| (.+)$", re.S)
+LINK_RE = re.compile(r"^\[\[([^\]|#]+)(?:\|[^\]]*)?\]\]: \S")
+SECTION_RE = re.compile(r"^## (.+)$", re.M)
+CITE_RE = re.compile(r"\[Source: (?:\[\[[^\]]+\]\]|[^\]]+)\]")
+
+
+def load_labels(path):
+    if not path:
+        return {}
+    try:
+        data = json.loads(_path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not all(
+                isinstance(v, list) and all(isinstance(x, str) for x in v) for v in data.values()):
+            raise ValueError("expected {\"type\": [\"Label\", ...]}")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"updater: UPDATER_LABELS unreadable: {exc}")
+    return {k: tuple(v) for k, v in data.items()}
+
+
+LABELS = load_labels(LABELS_FILE)
+
+PROMPT = """You keep a business's pages current from one new meeting note. Each page is about one
+customer, supplier, person or project. Everything you need is below. Do not use any tools, run
+commands or read files; answer directly with JSON.
+
+MEETING NOTE, "{stem}", dated {date}:
+---
+{meeting}
+---
+
+CURRENT PAGES of the entities this meeting names (summary; where things stand now, lines S1..;
+Open Threads lines T1..; lessons on how to work with them, lines A1..; See Also):
+{pages}
+
+Return {{"entities": [...]}} using only facts supported by the note. Preserve qualifications,
+dates and who said what. Omit a page if the note adds nothing to it. Use the exact page name
+as "entity". The checker attaches the citation, so leave citations out of proposed text.
+
+- timeline: new dated facts, one complete sentence per entry (40-300 characters).
+- state: "add" or "replace" a Now bullet starting with "**Label:**". Use the page's labels
+  when given. For replacements, put the current line ID in "old"; for additions leave it empty.
+- threads: "add", "update" or "close" an open item. Use "**Title** — detail" for new text.
+- analysis: "add" or "replace" a supported observation if the page has a lessons section.
+- summary: an updated description of the page subject, or an empty string to keep it.
+- see_also: links in the form "[[Exact page name]]: reason" to other pages in CURRENT PAGES.
+
+Keep Now at most 15 bullets, Open Threads at most 7 and lessons at most 8.
+Keep edits under 350 characters. Preserve lines cited to a person's direct statement.
+Preserve the source's wording for approximations and plans: "was to", "will", "agreed to" or "proposed" keeps that tense.
+Never name a person or company the meeting does not name. Return an empty entities list if nothing changed."""
+
+_OPS = lambda ops: {"type": "array", "items": {
+    "type": "object",
+    "properties": {"op": {"type": "string", "enum": ops},
+                   "old": {"type": "string"}, "new": {"type": "string"}},
+    "required": ["op", "old", "new"]}}
+SCHEMA = {
+    "type": "object",
+    "properties": {"entities": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "entity": {"type": "string"},
+            "timeline": {"type": "array", "items": {"type": "string"}},
+            "state": _OPS(["add", "replace"]),
+            "threads": _OPS(["add", "update", "close"]),
+            "analysis": _OPS(["add", "replace"]),
+            "summary": {"type": "string"},
+            "see_also": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["entity", "timeline", "state", "threads"]}}},
+    "required": ["entities"],
+}
+
+
+class Refused(Exception):
+    pass
+
+
+class SourceChanged(Refused):
+    """Abort a weekly batch while retaining the count of pages already applied/refused."""
+
+    def __init__(self, reason, written, refused):
+        super().__init__(reason)
+        self.written, self.refused = written, refused
+
+
+class WriteLimit(Exception):
+    """The run's line budget ran out partway through a note; it resumes next run."""
+
+    def __init__(self, written, refused):
+        super().__init__(written, refused)
+        self.written, self.refused = written, refused
+
+
+def log(msg):
+    line = f"{dt.datetime.now().isoformat(timespec='seconds')} {msg}"
+    print(line, flush=True)
+    if LOG_FILE:
+        try:
+            with _path(LOG_FILE).open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def folder(setting):
+    return VAULT / _path(setting)
+
+
+# --- vault reading -----------------------------------------------------------
+
+def frontmatter(text):
+    if not text.startswith("---\n"):
+        return {}
+    end = text.find("\n---\n", 4)
+    fields = {}
+    for line in text[4:end].splitlines():
+        key, sep, value = line.partition(":")
+        if sep and not line.startswith(" "):
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def entity_index(vault):
+    """Map each page name to its file; duplicate names are ambiguous and dropped."""
+    index, seen = {}, set()
+    for name in PAGE_DIRS:
+        for path in sorted((vault / name).glob("*.md")):
+            if path.stem in seen:
+                index.pop(path.stem, None)
+            else:
+                index[path.stem] = path
+            seen.add(path.stem)
+    return index
+
+
+def mention_terms(name, fields):
+    terms = {name}
+    aliases = fields.get("aliases", "").strip("[]")
+    terms.update(a.strip().strip("'\"") for a in aliases.split(",") if a.strip())
+    return terms
+
+
+def mentioned_entities(meeting_text, index):
+    """Pages named in the meeting by page name, alias, or `code`."""
+    lowered = meeting_text.lower()
+    found = []
+    for name, path in index.items():
+        fields = frontmatter(path.read_text(encoding="utf-8"))
+        if fields.get("category") == "personal":
+            continue
+        hit = any(re.search(r"(?<![\w-])" + re.escape(t.lower()) + r"(?![\w-])", lowered)
+                  for t in mention_terms(name, fields) if len(t) >= 3)
+        code = fields.get("code", "")
+        if not hit and len(code) >= 3:
+            hit = re.search(r"(?<![\w-])" + re.escape(code) + r"(?![\w-])", meeting_text)
+        if hit:
+            found.append(name)
+    return found
+
+
+def split_sections(text):
+    """Return (head, [(heading, body)]) where head is everything before the first ##."""
+    matches = list(SECTION_RE.finditer(text))
+    head = text[: matches[0].start()] if matches else text
+    sections = []
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        sections.append((m.group(1).strip(), text[m.start():end]))
+    return head, sections
+
+
+def bullets(section_text):
+    return [l for l in section_text.splitlines() if l.startswith("- ")]
+
+
+def line_ids(page_text):
+    """Number Now, Open Threads and lesson bullets so the model can name a line exactly."""
+    ids = {}
+    for heading, body in split_sections(page_text)[1]:
+        prefix = {NOW: "S", LESSONS: "A", THREADS: "T"}.get(heading)
+        if prefix:
+            ids.update({f"{prefix}{i}": l for i, l in enumerate(bullets(body), 1)})
+    return ids
+
+
+def resolve_ids(proposal, ids):
+    """Swap line ids in a proposal for the exact lines they name; an exact line passes as is."""
+    for key in ("state", "threads", "analysis"):
+        for op in proposal.get(key, []):
+            ref = op.get("old", "").strip()
+            if ref:
+                if ref in ids:
+                    op["old"] = ids[ref]
+                elif ref not in ids.values():
+                    raise Refused(f"unknown line id {ref!r}")
+    return proposal
+
+
+def plain_date(stem):
+    """The day of a chat-day, email or sheet-tab source; None for any other source."""
+    for pattern in PLAIN_RES:
+        m = pattern.match(stem)
+        if m:
+            return m.group(1)
+    return None
+
+
+def source_window(stem):
+    """The dates a source may give its facts: its own day, or a weekly's Monday to Sunday."""
+    m = MEETING_RE.match(stem)
+    if m:
+        return m.group(1), m.group(1)
+    m = DIRECT_RE.match(stem)
+    if m:
+        return m.group(2), m.group(2)
+    day = plain_date(stem)
+    if day:
+        return day, day
+    m = WEEK_RE.match(stem)
+    if m:
+        year, week = int(m.group(1)), int(m.group(2))
+        try:
+            return (dt.date.fromisocalendar(year, week, 1).isoformat(),
+                    dt.date.fromisocalendar(year, week, 7).isoformat())
+        except ValueError:
+            raise Refused(f"no such ISO week: {stem!r}")
+    raise Refused(f"not a meeting, weekly, direct, chat, email or sheet source: {stem!r}")
+
+
+def cite_date(cite):
+    """The day a citation speaks for: a weekly's Sunday, any other source's own day; "" if none."""
+    inner = cite[len("[Source: "):-1].strip()
+    if inner.startswith("[[") and inner.endswith("]]"):
+        inner = inner[2:-2].split("|")[0]
+    try:
+        return source_window(inner)[1]
+    except Refused:
+        m = re.search(r"\d{4}-\d{2}-\d{2}", inner)
+        return m.group(0) if m else ""
+
+
+def label_of(line):
+    m = LABEL_RE.match(line)
+    return m.group(1).strip() if m else None
+
+
+def mode_error(mode, vault):
+    """The write mode is declared, never inferred: `git` is its one value, and it needs the
+    vault's .git, so the vault's history is the audit trail and the undo. The caller commits."""
+    if mode != "git":
+        return "UPDATER_WRITE_MODE must be 'git'"
+    return None if (vault / ".git").exists() else "git mode needs the vault's .git"
+
+
+# --- the checker -------------------------------------------------------------
+
+LIMITS = {"state": 450, "thread": 450, "analysis": 450, "timeline": 300, "summary": 600,
+          "see_also": 220}
+
+
+def clean(text, what):
+    text = " ".join(str(text).split())
+    if not text:
+        raise Refused(f"empty {what}")
+    if "[source" in text.lower() or "\n" in text:
+        raise Refused(f"{what} supplies its own source")
+    if not 20 <= len(text) <= LIMITS[what]:
+        raise Refused(f"{what} length {len(text)}")
+    return text
+
+
+def protected(line):
+    """A line cited to a person's direct statement is never edited or removed."""
+    return bool(PROTECTED_RE.search(line))
+
+
+def edit_section(section_text, ops, render, cap, what, replay=False, closure_proven=False,
+                 labels=None, max_sources=None):
+    """Apply add/replace/update/close ops to one bullet section, returning new text.
+
+    With `labels`, a labelled Now: every bullet but a protected one starts with one of the
+    labels, once each, and the bullets keep the labels' order. With `max_sources`, a rewritten
+    line keeps the new source and only the newest of its old ones."""
+    if not ops:
+        return section_text
+    tail = section_text[len(section_text.rstrip("\n")):]
+    lines = section_text.rstrip("\n").split("\n")
+    before = len(bullets(section_text))
+    changes = []
+    for op in ops:
+        kind, old = op["op"], op.get("old", "")
+        if not replay:
+            old = old.strip()
+        elif kind not in ({"add", "update", "close"} if what == "thread" else {"add", "replace"}):
+            raise Refused(f"unknown {what} op {kind!r}")
+        if replay:
+            if kind == "add" and old:
+                raise Refused(f"{what} add must have an empty old target")
+            if kind != "add" and (not old.startswith("- ") or "\n" in old):
+                raise Refused(f"{what} {kind} needs the exact old bullet, not a line id")
+        line = None
+        if kind in ("replace", "update", "add"):
+            line = render(clean(op["new"], what))
+            if labels is not None and label_of(line[2:]) not in labels:
+                raise Refused(f"{what} label {label_of(line[2:])!r} is not one of {', '.join(labels)}")
+            if kind != "add":
+                # A rewritten line keeps the sources it already had, including on replay.
+                kept = [c for c in CITE_RE.findall(old) if c not in render("")]
+                if kept:
+                    head, sep, cite = line.rpartition(" [Source: ")
+                    new = sep.strip() + " " + cite
+                    if max_sources:
+                        kept = sorted(kept, key=cite_date, reverse=True)[:max_sources - 1]
+                        cites = sorted(kept + [new], key=cite_date, reverse=True)
+                    else:
+                        cites = kept + [new]
+                    line = f"{head} {' '.join(cites)}"
+                if what == "thread":
+                    # A thread is dated to its latest mention: an older source never moves it back.
+                    was, now = THREAD_DATE_RE.match(old), THREAD_DATE_RE.match(line)
+                    if was and now and was.group(1) > now.group(1):
+                        line = line[:now.start(1)] + was.group(1) + line[now.end(1):]
+        elif kind != "close":
+            raise Refused(f"unknown {what} op {kind!r}")
+        changes.append((kind, old, line))
+    if replay:
+        targets = [old for kind, old, _ in changes if kind != "add"]
+        outcomes = [line for _, _, line in changes if line is not None]
+        if len(targets) != len(set(targets)):
+            raise Refused(f"{what} proposal repeats an old target")
+        if len(outcomes) != len(set(outcomes)):
+            raise Refused(f"{what} proposal repeats an outcome")
+        # Every operation addresses the input snapshot or an already-applied outcome.
+        # Targeting another operation's output would make the same proposal fail on retry.
+        if any(line in targets and line != old for _, old, line in changes if line is not None):
+            raise Refused(f"{what} proposal chains operations")
+    for kind, old, line in changes:
+        if kind in ("replace", "update", "close"):
+            matches = [i for i, l in enumerate(lines) if (l if replay else l.strip()) == old]
+            if protected(old):
+                raise Refused(f"{what} {kind} touches a protected line")
+            if replay and kind != "close" and lines.count(line) > 1:
+                raise Refused(f"{what} {kind} outcome is ambiguous")
+            if replay and not matches:
+                if kind == "close" and closure_proven:
+                    continue
+                if kind != "close" and lines.count(line) == 1:
+                    continue
+            if len(matches) != 1:
+                raise Refused(f"{what} {kind} target not found exactly once")
+            if kind == "close":
+                del lines[matches[0]]
+            else:
+                if replay and line != old and line in lines:
+                    raise Refused(f"{what} {kind} would duplicate its outcome")
+                lines[matches[0]] = line
+        elif kind == "add":
+            if replay:
+                if lines.count(line) > 1:
+                    raise Refused(f"{what} add outcome is ambiguous")
+                if line in lines:
+                    continue
+            last = max((i for i, l in enumerate(lines) if l.startswith("- ")), default=0)
+            lines.insert(last + 1, line)
+    if labels is not None:
+        held = [label_of(l[2:]) for l in lines if l.startswith("- ") and not protected(l)]
+        if set(held) - set(labels) or len(held) != len(set(held)):
+            raise Refused(f"{what} needs each label at most once, from {', '.join(labels)}")
+        # Keep the labels' order; a protected bullet follows its label's compiled one.
+        slots = [i for i, l in enumerate(lines) if l.startswith("- ")]
+        rank = {name: i for i, name in enumerate(labels)}
+        ordered = sorted((lines[i] for i in slots),
+                         key=lambda l: (rank.get(label_of(l[2:]), len(labels)), protected(l)))
+        for i, l in zip(slots, ordered):
+            lines[i] = l
+    new = "\n".join(lines) + tail
+    if len(bullets(new)) > max(cap, before):
+        raise Refused(f"{what} over {cap} bullets")
+    return new
+
+
+def insert_timeline(section_text, new_lines, date):
+    """Insert new dated lines above the first older entry; Timeline only grows."""
+    tail = section_text[len(section_text.rstrip("\n")):]
+    lines = section_text.rstrip("\n").split("\n")
+    existing = set(lines)
+    fresh = [l for l in new_lines if l not in existing]
+    if not fresh:
+        return section_text
+    at = len(lines)
+    for i, l in enumerate(lines):
+        m = re.match(r"- \*\*(\d{4}-\d{2}-[\dxX]{2})\*\*", l)
+        if m and m.group(1) < date:
+            at = i
+            break
+    lines[at:at] = fresh
+    return "\n".join(lines) + tail
+
+
+def timeline_entries(items, window, cite):
+    """A one-day source dates every fact to its day; a weekly's facts carry their own date
+    inside the week, written "YYYY-MM-DD | sentence"."""
+    first, last = window
+    out = []
+    for item in items:
+        m = DATED_RE.match(str(item).strip())
+        if first == last and not m:
+            date, text = first, item
+        elif m and first <= m.group(1) <= last:
+            date, text = m.group(1), m.group(2)
+        else:
+            raise Refused(f"timeline date outside {first}..{last}: {str(item)[:40]!r}")
+        out.append((date, f"- **{date}** | {clean(text, 'timeline')} {cite}"))
+    return out
+
+
+def insert_dated(section_text, entries):
+    for date in sorted({d for d, _ in entries}, reverse=True):
+        section_text = insert_timeline(section_text, [l for d, l in entries if d == date], date)
+    return section_text
+
+
+def add_links(section_text, items, known, own, replay=False):
+    """See Also only gains links to pages that exist, one line per page."""
+    if not items:
+        return section_text
+    tail = section_text[len(section_text.rstrip("\n")):]
+    lines = section_text.rstrip("\n").split("\n")
+    for item in items:
+        text = clean(item, "see_also")
+        m = LINK_RE.match(text)
+        if not m:
+            raise Refused(f"see_also line is not '[[Page]]: reason': {text[:40]!r}")
+        target = m.group(1).strip()
+        if known is not None and target not in known:
+            raise Refused(f"see_also links a page that does not exist: {target!r}")
+        matching = [l for l in lines if f"[[{target}]]" in l or f"[[{target}|" in l]
+        if replay and matching and matching != [f"- {text}"]:
+            raise Refused(f"see_also existing link differs or is ambiguous: {target!r}")
+        if target == own or matching:
+            continue
+        last = max((i for i, l in enumerate(lines) if l.startswith("- ")), default=0)
+        lines.insert(last + 1, f"- {text}")
+    return "\n".join(lines) + tail
+
+
+def set_summary(head, text):
+    """Replace the blockquote summary under the title, or add one."""
+    lines = head.rstrip("\n").split("\n")
+    quote = [i for i, l in enumerate(lines) if l.startswith(">")]
+    if quote:
+        lines[quote[0]:quote[-1] + 1] = [f"> {text}"]
+    else:
+        title = next((i for i, l in enumerate(lines) if l.startswith("# ")), None)
+        if title is None:
+            raise Refused("page has no title to put a summary under")
+        lines[title + 1:title + 1] = ["", f"> {text}"]
+    return "\n".join(lines) + head[len(head.rstrip("\n")):]
+
+
+def set_last_enriched(head, date):
+    m = re.search(r"^last-enriched: (\S+)$", head, re.M)
+    if m:
+        return head if m.group(1) >= date else head.replace(m.group(0), f"last-enriched: {date}")
+    return head.replace("\n---\n", f"\nlast-enriched: {date}\n---\n", 1)
+
+
+def citation(stem):
+    """Notes in the vault are cited as links; direct statements and plain sources as text."""
+    return f"[Source: {stem}]" if DIRECT_RE.match(stem) or plain_date(stem) else f"[Source: [[{stem}]]]"
+
+
+def compile_page(original, proposal, stem, date, known=None, own=None, replay=False):
+    """Return the new page text for one entity proposal, or raise Refused.
+
+    `date` is the source's as-of day (a meeting's date, a weekly's Sunday); `known` is the
+    set of existing page names See Also may link; `own` is this page's name."""
+    fields = frontmatter(original)
+    if fields.get("category") == "personal":
+        raise Refused("personal page")
+    head, sections = split_sections(original)
+    names = [h for h, _ in sections]
+    for required in (NOW, THREADS, TIMELINE):
+        if names.count(required) != 1:
+            raise Refused(f"page needs exactly one ## {required}")
+    if proposal.get("see_also") and names.count(SEE_ALSO) != 1:
+        raise Refused(f"page needs exactly one ## {SEE_ALSO}")
+    if proposal.get("analysis") and names.count(LESSONS) != 1:
+        raise Refused(f"page needs exactly one ## {LESSONS}")
+    labels = LABELS.get(fields.get("type"))
+    held = sum(1 for l in bullets(dict(sections)[NOW]) if protected(l))
+    if own is None:
+        title = re.search(r"^# (.+)$", head, re.M)
+        own = title.group(1).strip() if title else None
+    window = source_window(stem)
+    cite = citation(stem)
+    entries = timeline_entries(proposal.get("timeline", []), window, cite)
+    closure_proven = False
+    if replay:
+        if len(entries) != len(set(entries)):
+            raise Refused("duplicate timeline outcome")
+        timeline = dict(sections)[TIMELINE].splitlines()
+        if any(timeline.count(line) > 1 for _, line in entries):
+            raise Refused("timeline outcome is ambiguous")
+        if any(op["op"] == "close" for op in proposal.get("threads", [])) and not entries:
+            raise Refused("thread close needs an accompanying timeline outcome")
+        closure_proven = bool(entries) and all(line in timeline for _, line in entries)
+    edits = {
+        NOW: lambda s: edit_section(
+            s, proposal.get("state", []), lambda t: f"- {t} {cite}",
+            len(labels) + held if labels else MAX_NOW, "state", replay,
+            labels=labels, max_sources=MAX_NOW_SOURCES if labels else None),
+        THREADS: lambda s: edit_section(
+            s, proposal.get("threads", []),
+            lambda t: "- " + re.sub(r"^\*\*(.+?)(?:\s*\(\d{4}-\d{2}-\d{2}\))?\*\*",
+                                  rf"**\1 ({date})**", t, count=1) + f" {cite}",
+            MAX_THREADS, "thread", replay, closure_proven),
+        LESSONS: lambda s: edit_section(
+            s, proposal.get("analysis", []), lambda t: f"- {t} {cite}", MAX_LESSONS,
+            "analysis", replay),
+        SEE_ALSO: lambda s: add_links(s, proposal.get("see_also", []), known, own, replay),
+        TIMELINE: lambda s: insert_dated(s, entries),
+    }
+    rebuilt = [edits[h](body) if h in edits else body for h, body in sections]
+    summary = " ".join(str(proposal.get("summary") or "").split())
+    new_head = set_summary(head, clean(summary, "summary")) if summary else head
+    if rebuilt == [body for _, body in sections] and new_head == head:
+        return original
+    return set_last_enriched(new_head, date) + "".join(rebuilt)
+
+
+# --- model -------------------------------------------------------------------
+
+def render_page(name, text):
+    head, sections = split_sections(text)
+    summary = " ".join(l.lstrip("> ").strip() for l in head.splitlines() if l.startswith(">"))
+    links = [l[2:] for h, body in sections if h == SEE_ALSO for l in bullets(body)]
+    out = [f"### {name}", f"summary: {summary}"]
+    labels = LABELS.get(frontmatter(text).get("type"))
+    if labels:
+        out.append("now labels: " + ", ".join(labels))
+    out += [f"{i}: {line[2:]}" for i, line in line_ids(text).items()]
+    if any(h == LESSONS and not bullets(body) for h, body in sections):
+        out.append("lessons: none yet")
+    return "\n".join(out + [f"see also: {l}" for l in links])
+
+
+def batches(pages, room):
+    """Split pages into even batches whose rendered text is about `room` bytes or less."""
+    sizes = {n: len(render_page(n, t).encode()) + 2 for n, t in pages.items()}
+    total = sum(sizes.values())
+    count = max(1, -(-total // max(room, 1)))
+    out, seen = [{} for _ in range(count)], 0
+    for name, text in pages.items():
+        out[min(count - 1, int((seen + sizes[name] / 2) * count / total))][name] = text
+        seen += sizes[name]
+    return [b for b in out if b]
+
+
+def wording():
+    """The style guide's Rules (first column) and Avoid bullets as a prompt block, or ""."""
+    try:
+        parts = SECTION_RE.split(STYLE.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return ""
+    sections = dict(zip(parts[1::2], parts[2::2]))
+    rules = []
+    for row in sections.get("Rules", "").splitlines():
+        cell = row.strip().strip("|").split("|")[0].strip() if row.startswith("|") else ""
+        if cell and cell != "Rule" and set(cell) - set("-: "):
+            rules.append(cell)
+    avoid = [l[2:].strip() for l in sections.get("Avoid", "").splitlines() if l.startswith("- ")]
+    if not rules and not avoid:
+        return ""
+    block = ("\n\nWording, from the style guide: write every summary, state, thread, lesson and"
+             " timeline text to these rules. They change wording, never facts; the formats above"
+             " stay as given.\n")
+    block += "".join(f"- {r}\n" for r in rules)
+    if avoid:
+        block += "Avoid:\n" + "".join(f"- {a}\n" for a in avoid)
+    return block.rstrip()
+
+
+def prompt_for(stem, date, meeting_text, pages):
+    rendered = "\n\n".join(render_page(name, text) for name, text in pages.items())
+    return PROMPT.format(stem=stem, date=date, meeting=meeting_text, pages=rendered) + wording()
+
+
+def _unfence(text):
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rsplit("```", 1)[0]
+    return text.strip()
+
+
+def entities_from(stdout):
+    """The proposals in the model command's output: {"entities": [...]}, bare or wrapped in a
+    CLI's JSON envelope under structuredOutput, structured_output or result."""
+    try:
+        data = json.loads(_unfence(stdout))
+        for key in ("structuredOutput", "structured_output", "result"):
+            if isinstance(data, dict) and "entities" not in data and key in data:
+                data = data[key]
+                if isinstance(data, str):
+                    data = json.loads(_unfence(data))
+        entities = data["entities"]
+    except (ValueError, KeyError, TypeError):
+        raise Refused(f"model output unreadable: {stdout.strip()[:200]}")
+    if not isinstance(entities, list) or any(not isinstance(e, dict) for e in entities):
+        raise Refused("model output: entities must be a list of objects")
+    return entities
+
+
+def call_model(prompt):
+    """Run UPDATER_MODEL_CMD with the prompt on stdin; return its stdout. The whole process
+    group is killed on timeout, so a CLI's own children cannot outlive the run."""
+    if not MODEL_CMD:
+        raise Refused("UPDATER_MODEL_CMD is not set")
+    with tempfile.TemporaryDirectory() as cwd:
+        schema = Path(cwd) / "schema.json"
+        schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
+        p = subprocess.Popen(MODEL_CMD, shell=True, cwd=cwd, text=True, start_new_session=True,
+                             env={**os.environ, "UPDATER_SCHEMA_FILE": str(schema)},
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, err = p.communicate(prompt, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            raise Refused(f"model timeout after {TIMEOUT}s")
+    if p.returncode != 0:
+        raise Refused(f"model exit={p.returncode}: {(err or out).strip()[:200]}")
+    return out
+
+
+def propose(stem, date, meeting_text, pages):
+    return entities_from(call_model(prompt_for(stem, date, meeting_text, pages)))
+
+
+# --- runner ------------------------------------------------------------------
+
+def atomic_write(path, text):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".updater-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def lines_added(before, after):
+    return sum(1 for l in difflib.ndiff(before.splitlines(), after.splitlines())
+               if l.startswith("+ "))
+
+
+def show_diff(name, before, after):
+    sys.stdout.writelines(difflib.unified_diff(
+        before.splitlines(True), after.splitlines(True), f"a/{name}.md", f"b/{name}.md", n=0))
+
+
+def unchanged_since_read(path, before):
+    if path.read_text(encoding="utf-8") != before:
+        raise Refused("page changed since it was read; it is retried next run")
+
+
+PROPOSAL_ERRORS = (Refused, KeyError, TypeError, AttributeError, ValueError)
+
+
+def run_weekly(path, index, dry_run, proposals, source_sha256):
+    """Reconcile attended proposals from a rebuilt weekly or a redone meeting against exact
+    source and page snapshots.
+
+    Completion is the requested outcome on the page, never a filename receipt. Hashes
+    guard inputs; deciding whether an older week's fact supersedes current truth belongs
+    to the attended author, who must read the current page and relevant newer sources.
+    """
+    written = refused = 0
+
+    def check_source():
+        if not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+            raise Refused("source_sha256 must be the source file's SHA-256")
+        try:
+            current = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise SourceChanged(f"source_sha256 cannot be checked: {exc}", written, refused) from exc
+        if current != source_sha256:
+            raise SourceChanged("source_sha256 changed; reread the source and regenerate proposals",
+                                written, refused)
+
+    check_source()
+    names = [p.get("entity", "") for p in proposals]
+    if any(not isinstance(name, str) or not name for name in names):
+        raise Refused("every proposal needs an entity name")
+    if len(names) != len(set(names)):
+        raise Refused("duplicate entity proposals")
+    date = source_window(path.stem)[1]
+    for proposal in proposals:
+        check_source()
+        name = proposal.get("entity", "")
+        try:
+            if name not in index:
+                raise Refused("no such page")
+            base = proposal.get("base_sha256")
+            if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{64}", base):
+                raise Refused("base_sha256 must be the page file's SHA-256")
+            before_bytes = index[name].read_bytes()
+            before = before_bytes.decode("utf-8")
+            after = compile_page(before, proposal, path.stem, date, set(index), name, replay=True)
+            if after != before and hashlib.sha256(before_bytes).hexdigest() != base:
+                raise Refused("base_sha256 changed; reread this page and regenerate its proposal")
+            if index[name].read_bytes() != before_bytes:
+                raise Refused("page changed before write; reread and regenerate its proposal")
+        except (*PROPOSAL_ERRORS, OSError, UnicodeError) as exc:
+            log(f"  REFUSED {name}: {exc}")
+            refused += 1
+            continue
+        # A source change aborts the remaining batch, including after a partial write.
+        check_source()
+        if after == before:
+            log(f"  UNCHANGED {name}: requested outcome already present")
+            continue
+        added = lines_added(before, after)
+        check_source()
+        try:
+            if index[name].read_bytes() != before_bytes:
+                raise Refused("page changed before write; reread and regenerate its proposal")
+            if dry_run:
+                show_diff(name, before, after)
+            else:
+                atomic_write(index[name], after)
+        except (Refused, OSError) as exc:
+            log(f"  REFUSED {name}: {exc}")
+            refused += 1
+            continue
+        written += added
+        log(f"  CHANGED {name}: {'would write' if dry_run else 'wrote'} {added} line(s)")
+    check_source()
+    return written, refused
+
+
+def run_meeting(path, index, dry_run, budget, proposals=None, source_sha256=None):
+    """Compile one source note, a meeting or a weekly. With `proposals` (attended) the
+    given changes are checked and applied and no model is called.
+    Returns (lines written, pages refused)."""
+    stem = path.stem
+    # A rebuilt weekly, or a meeting redone from its recording, comes with source_sha256 and is
+    # reconciled against exact bytes, so a page that already cites it is eligible again.
+    if proposals is not None and (WEEK_RE.fullmatch(stem) or source_sha256 is not None):
+        return run_weekly(path, index, dry_run, proposals, source_sha256)
+    done_file = STATE_DIR / "done" / f"{stem}.txt"
+    done = set(done_file.read_text().splitlines()) if done_file.exists() else set()
+    date = source_window(stem)[1]
+    meeting_text = path.read_text(encoding="utf-8")
+    named = ([p.get("entity", "") for p in proposals] if proposals is not None
+             else mentioned_entities(meeting_text, index))
+    # A page that already cites this note was updated from it, here or by another run.
+    pages, cited = {}, set()
+    for n in named:
+        if n in index and n not in done:
+            text = index[n].read_text(encoding="utf-8")
+            if f"[[{stem}]]" in text:
+                cited.add(n)
+            else:
+                pages[n] = text
+    if done:
+        log(f"  already updated on an earlier try: {', '.join(sorted(done))}")
+    if cited:
+        log(f"  already cite this note: {', '.join(sorted(cited))}")
+    skip = done | cited
+    if not pages and not any(n not in index for n in named if n not in skip):
+        log("  no pages to update")
+        return 0, 0
+    if proposals is None:
+        if len(meeting_text) > MAX_MEETING_CHARS:
+            raise Refused(f"meeting over {MAX_MEETING_CHARS} chars")
+        fixed = len(prompt_for(stem, date, meeting_text, {}).encode())
+        groups = batches(pages, BATCH_BYTES - fixed)
+        work = [(b, lambda b=b: propose(stem, date, meeting_text, b)) for b in groups]
+    else:
+        work = [(pages, lambda: proposals)]
+    written = refused = 0
+    known = set(index)
+    on_disk = dict(pages)
+    for n, (batch, proposed) in enumerate(work, 1):
+        if len(work) > 1:
+            log(f"  batch {n}/{len(work)}: {len(batch)} page(s)")
+        for proposal in proposed():
+            name = proposal.get("entity", "")
+            if name in skip:
+                continue
+            try:
+                if name not in batch:
+                    raise Refused("not one of the pages sent")
+                before = batch[name]
+                after = compile_page(before, resolve_ids(proposal, line_ids(before)), stem, date,
+                                     known, name)
+                if after != before:
+                    unchanged_since_read(index[name], on_disk[name])
+            except PROPOSAL_ERRORS as exc:
+                log(f"  REFUSED {name}: {exc}")
+                refused += 1
+                continue
+            if after == before:
+                continue
+            added = lines_added(before, after)
+            if written + added > budget:
+                log(f"  WRITE LIMIT reached before {name}")
+                raise WriteLimit(written, refused)
+            if dry_run:
+                show_diff(name, before, after)
+            else:
+                atomic_write(index[name], after)
+                on_disk[name] = after
+                done_file.parent.mkdir(parents=True, exist_ok=True)
+                with done_file.open("a") as f:
+                    f.write(name + "\n")
+            batch[name] = after
+            written += added
+            log(f"  {'would update' if dry_run else 'updated'} {name}: {added} line(s)")
+    return written, refused
+
+
+def run_direct(stem, index, dry_run, proposals):
+    """Apply one direct statement (`<name>, direct YYYY-MM-DD`, cited to that person and
+    protected from later edits) or one chat-day, email or sheet tab (cited to it and editable
+    like a meeting's lines). Returns (lines written, pages refused)."""
+    date = source_window(stem)[1]
+    written = refused = 0
+    for proposal in proposals:
+        name = proposal.get("entity", "")
+        try:
+            if name not in index:
+                raise Refused("no such page")
+            before = index[name].read_text(encoding="utf-8")
+            if citation(stem) in before:
+                # Already applied: a retry of the same file must not add its lines twice.
+                log(f"  UNCHANGED {name}: already cites {stem}")
+                continue
+            after = compile_page(before, resolve_ids(proposal, line_ids(before)), stem, date,
+                                 set(index), name)
+            if after != before:
+                unchanged_since_read(index[name], before)
+        except PROPOSAL_ERRORS as exc:
+            log(f"  REFUSED {name}: {exc}")
+            refused += 1
+            continue
+        if after == before:
+            continue
+        added = lines_added(before, after)
+        if dry_run:
+            show_diff(name, before, after)
+        else:
+            atomic_write(index[name], after)
+        written += added
+        log(f"  {'would update' if dry_run else 'updated'} {name}: {added} line(s)")
+    return written, refused
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="updater")
+    ap.add_argument("--since-days", type=int, default=21)
+    ap.add_argument("--max-meetings", type=int, default=6)
+    ap.add_argument("--max-writes", type=int,
+                    default=int(os.environ.get("UPDATER_MAX_WRITES", "80")))
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--meeting", help="one meeting or weekly note, by filename stem")
+    ap.add_argument("--direct", nargs=2, metavar=("NAME", "YYYY-MM-DD"),
+                    help="with --proposals: apply what NAME stated directly that day")
+    ap.add_argument("--source", metavar="CITATION",
+                    help='with --proposals: apply one chat-day, email or sheet tab, cited as given: '
+                         '"WhatsApp, CHAT, YYYY-MM-DD" (or WeChat, Teams, Slack, Telegram), '
+                         '"Email KEY, SENDER, YYYY-MM-DD" or "Sheet, SHEET, TAB, YYYY-MM-DD"')
+    ap.add_argument("--proposals", help="attended run: apply this JSON file's proposals "
+                                        '({"entities": [...]}); weeklies also need source_sha256 '
+                                        'and per-page base_sha256; no model call')
+    args = ap.parse_args(argv)
+
+    attended = args.proposals is not None
+    if not args.dry_run:
+        error = mode_error(os.environ.get("UPDATER_WRITE_MODE", ""), VAULT)
+        if error:
+            log(f"ABORT: {error}")
+            return 1
+    if not attended and not MODEL_CMD:
+        log("ABORT: set UPDATER_MODEL_CMD, or pass --proposals")
+        return 1
+    proposals = source_sha256 = None
+    if attended:
+        if sum(map(bool, (args.meeting, args.direct, args.source))) != 1:
+            log("ABORT: --proposals needs exactly one of --meeting, --direct and --source")
+            return 1
+        try:
+            payload = json.loads(Path(args.proposals).read_text(encoding="utf-8"))
+            proposals = payload["entities"]
+            source_sha256 = payload.get("source_sha256")
+            if not isinstance(proposals, list) or any(not isinstance(p, dict) for p in proposals):
+                raise ValueError("entities must be a list of proposals")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            log(f"ABORT: proposals unreadable: {exc}")
+            return 1
+        # The session's agent wrote every proposal against the approved note; no line cap.
+        args.max_writes = 10 ** 6
+        if args.direct or args.source:
+            stem = f"{args.direct[0]}, direct {args.direct[1]}" if args.direct else args.source
+            try:
+                day = source_window(stem)[1]
+                dt.date.fromisoformat(day)
+                if not (DIRECT_RE.match(stem) or plain_date(stem)):
+                    raise ValueError(stem)
+            except (Refused, ValueError):
+                log("ABORT: the source must read 'NAME, direct YYYY-MM-DD', 'WhatsApp, CHAT, "
+                    "YYYY-MM-DD', 'Email KEY, SENDER, YYYY-MM-DD' or 'Sheet, SHEET, TAB, "
+                    "YYYY-MM-DD', with no brackets or commas inside a name")
+                return 1
+            wrote, refused = run_direct(stem, entity_index(VAULT), args.dry_run, proposals)
+            log(f"summary: applied={wrote} failed={refused} limited=false meetings=0")
+            return 1 if refused else 0
+
+    weekly_attended = attended and WEEK_RE.fullmatch(args.meeting or "")
+    processed_file = STATE_DIR / "processed.txt"
+    lock = None
+    if not args.dry_run:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE_DIR / ".run.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("ABORT: another run holds the lock")
+            lock.close()
+            return 1
+    processed = (set(processed_file.read_text().splitlines())
+                 if not weekly_attended and processed_file.exists() else set())
+
+    meetings = sorted(p for p in folder(MEETINGS).glob("*.md") if MEETING_RE.match(p.stem))
+    if args.meeting:
+        todo = [p for p in (folder(MEETINGS) / f"{args.meeting}.md",
+                            folder(WEEKS) / f"{args.meeting}.md") if p.exists()]
+    else:
+        cutoff = (dt.date.today() - dt.timedelta(days=args.since_days)).isoformat()
+        todo = [p for p in meetings if p.stem[:10] >= cutoff and p.stem not in processed]
+        todo = todo[: args.max_meetings]
+
+    index = entity_index(VAULT)
+    log(f"{len(todo)} meeting(s) to process; {len(index)} pages indexed")
+    if weekly_attended and len(todo) != 1:
+        log("ABORT: attended weekly needs exactly one source note")
+        if lock:
+            lock.close()
+        return 1
+    applied = failed = 0
+    limited = False
+    for path in todo:
+        log(f"- {path.stem}")
+        try:
+            wrote, refused = run_meeting(path, index, args.dry_run, args.max_writes - applied,
+                                         proposals, source_sha256)
+        except SourceChanged as exc:
+            log(f"  REFUSED weekly: {exc}")
+            applied += exc.written
+            failed += exc.refused + 1
+            break
+        except Refused as exc:
+            log(f"  REFUSED meeting: {exc}")
+            failed += 1
+            continue
+        except WriteLimit as exc:
+            applied += exc.written
+            failed += exc.refused
+            limited = True
+            break
+        applied += wrote
+        failed += refused
+        if applied >= args.max_writes:
+            limited = True
+        if not refused and not args.dry_run and not weekly_attended:
+            with processed_file.open("a") as f:
+                f.write(path.stem + "\n")
+            (STATE_DIR / "done" / f"{path.stem}.txt").unlink(missing_ok=True)
+        if limited:
+            break
+    log(f"summary: applied={applied} failed={failed} "
+        f"limited={str(limited).lower()} meetings={len(todo)}")
+    if lock:
+        lock.close()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
