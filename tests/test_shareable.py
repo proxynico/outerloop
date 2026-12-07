@@ -24,18 +24,11 @@ MARKDOWN_LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
 def shared_files():
-    # Source archives omit the private repository's maintenance files.
-    attributes = ROOT / ".gitattributes"
-    excluded = set()
-    if attributes.exists():
-        excluded = {line.removesuffix(" export-ignore") for line in attributes.read_text().splitlines()
-                    if line.endswith(" export-ignore")}
     for folder, directories, names in os.walk(ROOT):
         directories[:] = [d for d in directories if d not in {".git", ".venv", "__pycache__"}]
         for name in names:
-            path = Path(folder) / name
-            if name != ".git" and path.relative_to(ROOT).as_posix() not in excluded:
-                yield path
+            if name != ".git":
+                yield Path(folder) / name
 
 
 class ShareableTests(unittest.TestCase):
